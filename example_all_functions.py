@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import io
 import json
 import os
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,6 +29,7 @@ DEFAULT_SERIAL = "bd96a836feca45cb91c86ee65d281f52"
 
 ROOT = Path(__file__).resolve().parent
 MAP_PATH = ROOT / "map" / "map.json"
+MODEL_837P_PATH = ROOT / "map" / "model837P.json"
 SAMPLE_EDI_PATH = ROOT / "edi" / "837p.txt"
 SAMPLE_EDI_INVALID_PATH = ROOT / "edi" / "837p_error.txt"
 
@@ -232,12 +235,84 @@ def demo_iterators(parsed_json: str) -> None:
     print(f"  iter_merge -> {len(segments)} segments")
 
 
+def demo_models() -> None:
+    """add_model, count_models, remove_model, clear_models"""
+    section("Models by value: add_model, count_models, remove_model, clear_models")
+
+    model = MODEL_837P_PATH.read_bytes()
+    ef.add_model(model)
+    print(f"  add_model <- {MODEL_837P_PATH.relative_to(ROOT)} (no key: added under each message's keys)")
+    ef.add_model(model, "837:005010X222A1:ACME")
+    print("  add_model <- the same model under the key 837:005010X222A1:ACME")
+    print(f"  count_models -> {ef.count_models()}")
+    ef.remove_model("837:005010X222A1:ACME")
+    print(f"  remove_model(837:005010X222A1:ACME) -> count_models {ef.count_models()}")
+    try:
+        ef.remove_model("850")
+    except ef.EdiFabricError as exc:
+        print(f"  remove_model(850) -> {exc.code} {exc.message}")
+
+
+def demo_typed_numbers() -> str:
+    """parse with typed numbers, build_with_models"""
+    section("Typed numbers: parse with json.typed_numbers, build_with_models")
+
+    config = json.dumps({"json": {"typed_numbers": True}})
+    output, _ = ef.parse(SAMPLE_EDI, ef.ParseMode.JSON, config)
+    print(f"  R and Nn elements are JSON numbers: {preview(output, 300)}")
+    edi = ef.build_with_models(output, postfix=os.linesep)
+    print(f"  build_with_models -> {len(edi)} bytes of X12, by the model of each transaction")
+    print(preview(edi, 400))
+    return output
+
+
+def demo_parse_stream(log_dir: Path) -> None:
+    """parse_stream"""
+    section("Streaming parse: parse_stream to a file")
+
+    path = log_dir / "837p.json"
+    with open(path, "wb") as file:
+        length, offset = ef.parse_stream(SAMPLE_EDI, file, ef.ParseMode.JSON_VALIDATE, json.dumps(PARSE_CONFIG))
+    print(f"  parse_stream -> {length} bytes written to {path}, validation from offset {offset}")
+
+    blocks = []
+    ef.parse_stream(SAMPLE_EDI, blocks.append)
+    print(f"  parse_stream to a callable -> {len(blocks)} blocks, {sum(len(b) for b in blocks)} bytes")
+    path.unlink()
+
+
+def demo_sessions(typed_json: str) -> None:
+    """open_split, open_merge, open_merge_with_models"""
+    section("Sessions: open_split on two threads, open_merge, open_merge_with_models")
+
+    results = {}
+
+    def split(name: str) -> None:
+        with ef.open_split(SAMPLE_EDI, ef.ParseMode.JSON, json.dumps(SPLIT_CONFIG)) as session:
+            results[name] = [len(payload) for payload, _, _ in session]
+
+    threads = [threading.Thread(target=split, args=(name,)) for name in ("thread 1", "thread 2")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for name, sizes in results.items():
+        print(f"  open_split on {name} -> {len(sizes)} payloads, sizes {sizes}")
+
+    parsed, _ = ef.parse(SAMPLE_EDI, ef.ParseMode.JSON)
+    with ef.open_merge(parsed) as session:
+        print(f"  open_merge -> {sum(1 for _ in session)} segments")
+    with ef.open_merge_with_models(typed_json) as session:
+        segments = list(session)
+    print(f"  open_merge_with_models (typed numbers) -> {len(segments)} segments, first {segments[0].decode()!r}")
+
+
 def demo_teardown() -> None:
     """clear_cache, shutdown_logger"""
     section("Teardown: clear_cache, shutdown_logger")
 
     ef.clear_cache()
-    print("  clear_cache -> map, license, stream state and results reset")
+    print("  clear_cache -> map, models, license, sessions, stream state and results reset")
     ef.shutdown_logger()
     print("  shutdown_logger -> logger stopped")
 
@@ -285,6 +360,14 @@ def main() -> int:
                 demo_build(parsed_json)
                 demo_merge(parsed_json)
                 demo_iterators(parsed_json)
+
+                # Native 2.0.0
+                demo_models()
+                typed_json = demo_typed_numbers()
+                demo_parse_stream(ROOT)
+                demo_sessions(typed_json)
+                ef.clear_models()
+                print("  clear_models -> the models added are removed; the map stays")
             except ef.EdiFabricError as exc:
                 print(f"\n{exc}", file=sys.stderr)
                 print(

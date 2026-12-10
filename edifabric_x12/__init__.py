@@ -7,6 +7,9 @@ Native return codes: 0 = success, 1 = InsufficientCapacity (grow-and-retry),
 anything else is an error whose message comes from get_error.
 
 The wrappers handle grow-and-retry internally and raise EdiFabricError on failure.
+
+Native 2.0.0 added models by value (add_model), build_with_models, parse_stream, and
+split and merge sessions (open_split, open_merge) that can run on several threads at once.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import os
 import sys
 from enum import IntEnum
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Iterator, List, Optional, Tuple, Union
 
 BytesLike = Union[bytes, bytearray, memoryview, str]
 
@@ -79,6 +82,11 @@ class ErrorCode(IntEnum):
     INVALID_JSON = 637
     INCORRECT_LICENSE = 638
     LICENSE_QUOTA_EXCEEDED = 639
+    LICENSE_SERVER_UNREACHABLE = 640
+    MODEL_INCORRECT = 641
+    MODEL_NOT_FOUND = 642
+    SESSION_NOT_FOUND = 643
+    OUTPUT_ABORTED = 644
 
 
 class EdiFabricError(RuntimeError):
@@ -94,6 +102,16 @@ class EdiFabricError(RuntimeError):
 
 _LIB: Optional[ctypes.CDLL] = None
 _HAS_FREE_ERROR = False
+
+# parse_stream's callback: int write(const unsigned char* data, int length, void* state).
+_WRITE_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+
+# The exports added in Native 2.0.0. A 1.x library loads without them; calling one raises.
+_V2_EXPORTS = (
+    "add_model", "remove_model", "clear_models", "count_models", "build_with_models", "parse_stream",
+    "split_open", "split_next", "merge_open", "merge_open_with_models", "merge_next", "session_result",
+    "session_close",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -155,8 +173,29 @@ def _bind(lib: ctypes.CDLL) -> None:
         "merge": ([c_int_p], ctypes.c_int),
         "get_result": ([buf, ctypes.c_int], ctypes.c_int),
         "get_error": ([ctypes.c_int], ctypes.c_void_p),
+        "add_model": ([buf, ctypes.c_int, buf, ctypes.c_int], ctypes.c_int),
+        "remove_model": ([buf, ctypes.c_int], ctypes.c_int),
+        "clear_models": ([], ctypes.c_int),
+        "count_models": ([], ctypes.c_int),
+        "build_with_models": (
+            [buf, ctypes.c_int, ctypes.c_char_p, buf, ctypes.c_int, buf, ctypes.c_int, c_int_p],
+            ctypes.c_int,
+        ),
+        "parse_stream": (
+            [buf, ctypes.c_int, ctypes.c_int, buf, ctypes.c_int, _WRITE_FN, ctypes.c_void_p, c_int64_p, c_int64_p],
+            ctypes.c_int,
+        ),
+        "split_open": ([buf, ctypes.c_int, ctypes.c_int, buf, ctypes.c_int, c_int64_p], ctypes.c_int),
+        "split_next": ([ctypes.c_int64, c_int_p, c_int_p, c_ubyte_p], ctypes.c_int),
+        "merge_open": ([buf, ctypes.c_int, c_int64_p], ctypes.c_int),
+        "merge_open_with_models": ([buf, ctypes.c_int, buf, ctypes.c_int, c_int64_p], ctypes.c_int),
+        "merge_next": ([ctypes.c_int64, c_int_p], ctypes.c_int),
+        "session_result": ([ctypes.c_int64, buf, ctypes.c_int], ctypes.c_int),
+        "session_close": ([ctypes.c_int64], ctypes.c_int),
     }
     for name, (argtypes, restype) in signatures.items():
+        if name in _V2_EXPORTS and not hasattr(lib, name):
+            continue
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
@@ -200,6 +239,14 @@ def load_library(path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
 
 def _lib() -> ctypes.CDLL:
     return _LIB if _LIB is not None else load_library()
+
+
+def _v2(name: str) -> Any:
+    """Return a Native 2.0.0 export, or raise when the loaded library is older."""
+    lib = _lib()
+    if not hasattr(lib, name):
+        raise RuntimeError(f"{name} needs ediFabric Native 2.0.0 or later; the loaded library is older.")
+    return getattr(lib, name)
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +343,7 @@ def shutdown_logger() -> None:
 
 
 def clear_cache() -> None:
-    """Reset the model map, split/merge state, last result, license, and logger."""
+    """Reset the model map and added models, split/merge state and sessions, last result, license, and logger. Call it when nothing else is running."""
     check(_lib().clear_cache(), "clear_cache")
 
 
@@ -382,12 +429,35 @@ def parse(
 
     offset is 0 for mode 1; for modes 2 and 3 it marks where the validation and
     acknowledgment section begins inside output.
+
+    config is the ParseConfig JSON; {"json": {"typed_numbers": true}} writes the R and Nn
+    elements as JSON numbers (build those back with build_with_models).
+
+    Without capacity, the library is asked for the output's size first and keeps the output,
+    so the second call only copies it. With capacity, the output buffer starts at that size.
     """
     input_buffer, input_length = _utf8(edi)
     config_buffer, config_length = _utf8(config)
-    cap = capacity if capacity is not None else max(4096, input_length * 12)
     out_length = ctypes.c_int(0)
     out_offset = ctypes.c_int(0)
+
+    if capacity is None:
+        rc = _lib().parse(
+            input_buffer,
+            input_length,
+            int(mode),
+            config_buffer,
+            config_length,
+            None,
+            0,
+            ctypes.byref(out_length),
+            ctypes.byref(out_offset),
+        )
+        if rc == SUCCESS:
+            return "", out_offset.value
+        if rc != INSUFFICIENT_CAPACITY:
+            check(rc, "parse")
+    cap = capacity if capacity is not None else max(1, out_length.value)
 
     while True:
         buffer = ctypes.create_string_buffer(cap)
@@ -462,6 +532,34 @@ def build(
     return _with_growth(cap, "build", call).decode("utf-8")
 
 
+def build_with_models(
+    json_text: BytesLike,
+    postfix: Optional[str] = None,
+    model: Optional[BytesLike] = None,
+    capacity: Optional[int] = None,
+) -> str:
+    """
+    Build X12 EDI from JSON by the model of each transaction (Native 2.0.0).
+
+    The models are found as parse finds them (set_map, add_model), from each transaction's
+    ST and the GS and ISA it's in, or by model, a map's model name. JSON with typed numbers
+    (parse with {"json": {"typed_numbers": true}}) must be built with this, not build.
+    """
+    fn = _v2("build_with_models")
+    input_buffer, input_length = _utf8(json_text)
+    model_buffer, model_length = _utf8(model)
+    postfix_bytes = postfix.encode("utf-8") if postfix is not None else None
+    cap = capacity if capacity is not None else max(4096, input_length)
+
+    def call(buffer: ctypes.Array, current: int, out_length: ctypes.c_int) -> int:
+        return fn(
+            input_buffer, input_length, postfix_bytes, model_buffer, model_length, buffer, current,
+            ctypes.byref(out_length),
+        )
+
+    return _with_growth(cap, "build_with_models", call).decode("utf-8")
+
+
 def start_merge(json_text: BytesLike) -> None:
     """Begin a streaming merge from a full interchange JSON document."""
     buffer, length = _utf8(json_text)
@@ -482,6 +580,213 @@ def get_result(size: int) -> bytes:
     buffer = ctypes.create_string_buffer(size)
     check(_lib().get_result(buffer, size), "get_result")
     return buffer.raw[:size]
+
+
+# ---------------------------------------------------------------------------
+# Models by value (Native 2.0.0)
+# ---------------------------------------------------------------------------
+
+def add_model(model: BytesLike, key: Optional[BytesLike] = None) -> None:
+    """
+    Add a model (Native JSON) by value, as well as or instead of the map.
+
+    key is a map key ("850", "850:004010", "837:005010X222A1:sender", ...). Without one the
+    model is added under {transaction}:{version} and {transaction}:{model} of each of its
+    messages. The model is copied; a key added already is replaced. A parse or split looks
+    for its model in the models added first, then in the map. Raises 641 (MODEL_INCORRECT)
+    when the JSON isn't a model or has nothing to map it by.
+    """
+    fn = _v2("add_model")
+    key_buffer, key_length = _utf8(key)
+    model_buffer, model_length = _utf8(model)
+    check(fn(key_buffer, key_length, model_buffer, model_length), "add_model")
+
+
+def remove_model(key: BytesLike) -> None:
+    """Remove the model added under key; 642 (MODEL_NOT_FOUND) when there's none."""
+    fn = _v2("remove_model")
+    key_buffer, key_length = _utf8(key)
+    check(fn(key_buffer, key_length), "remove_model")
+
+
+def clear_models() -> None:
+    """Remove every model added with add_model; the map stays."""
+    check(_v2("clear_models")(), "clear_models")
+
+
+def count_models() -> int:
+    """Return the number of keys models were added under."""
+    return int(_v2("count_models")())
+
+
+# ---------------------------------------------------------------------------
+# Streaming parse (Native 2.0.0)
+# ---------------------------------------------------------------------------
+
+Sink = Union[Callable[[bytes], Any], Any]
+
+
+def parse_stream(
+    edi: BytesLike,
+    output: Sink,
+    mode: int = ParseMode.JSON,
+    config: Optional[BytesLike] = None,
+) -> Tuple[int, int]:
+    """
+    Parse a whole interchange, giving the output to output as it's made, in blocks.
+
+    output is a binary file-like object (anything with write(bytes)) or a callable that
+    takes bytes. Nothing is kept in memory, so this suits large files written to a file or
+    a response. Returns (length, offset): the total bytes written, and for modes 2 and 3 where
+    the validation section begins. An exception raised by output stops the parse and is
+    raised again here.
+    """
+    fn = _v2("parse_stream")
+    write = output.write if hasattr(output, "write") else output
+    input_buffer, input_length = _utf8(edi)
+    config_buffer, config_length = _utf8(config)
+    failure: List[BaseException] = []
+
+    def on_block(data: int, length: int, _state: int) -> int:
+        try:
+            write(ctypes.string_at(data, length))
+            return 0
+        except BaseException as exc:  # never unwind into the native library
+            failure.append(exc)
+            return 1
+
+    callback = _WRITE_FN(on_block)  # kept alive until the call returns
+    out_length = ctypes.c_int64(0)
+    out_offset = ctypes.c_int64(0)
+    rc = fn(
+        input_buffer, input_length, int(mode), config_buffer, config_length, callback, None,
+        ctypes.byref(out_length), ctypes.byref(out_offset),
+    )
+    if failure:
+        raise failure[0]
+    check(rc, "parse_stream")
+    return out_length.value, out_offset.value
+
+
+# ---------------------------------------------------------------------------
+# Split and merge sessions (Native 2.0.0)
+# ---------------------------------------------------------------------------
+
+class _Session:
+    """A split or merge of its own. Use one session from one thread at a time."""
+
+    def __init__(self, handle: int) -> None:
+        self._handle: Optional[int] = handle
+
+    @property
+    def handle(self) -> int:
+        if self._handle is None:
+            raise ValueError("the session is closed")
+        return self._handle
+
+    def _result(self, size: int) -> bytes:
+        buffer = ctypes.create_string_buffer(size)
+        check(_v2("session_result")(self.handle, buffer, size), "session_result")
+        return buffer.raw[:size]
+
+    def close(self) -> None:
+        """Release the session. Closing it again does nothing."""
+        handle, self._handle = self._handle, None
+        if handle is not None and _LIB is not None:
+            rc = _LIB.session_close(handle)
+            if rc not in (SUCCESS, ErrorCode.SESSION_NOT_FOUND):
+                check(rc, "session_close")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class SplitSession(_Session):
+    """A split opened with open_split. Iterate it for (payload, offset, is_last)."""
+
+    def next(self) -> Tuple[bytes, int, bool]:
+        """Advance one step and return (payload, offset, is_last); payload is b"" on steps without data."""
+        size = ctypes.c_int(0)
+        offset = ctypes.c_int(0)
+        last = ctypes.c_ubyte(0)
+        check(
+            _v2("split_next")(self.handle, ctypes.byref(size), ctypes.byref(offset), ctypes.byref(last)),
+            "split_next",
+        )
+        payload = self._result(size.value) if size.value > 0 else b""
+        return payload, offset.value, bool(last.value)
+
+    def __iter__(self) -> Iterator[Tuple[bytes, int, bool]]:
+        while True:
+            payload, offset, is_last = self.next()
+            if payload:
+                yield payload, offset, is_last
+            if is_last:
+                break
+
+
+class MergeSession(_Session):
+    """A merge opened with open_merge or open_merge_with_models. Iterate it for X12 segments."""
+
+    def next(self) -> Optional[bytes]:
+        """Return the next segment, or None at the end."""
+        size = ctypes.c_int(0)
+        check(_v2("merge_next")(self.handle, ctypes.byref(size)), "merge_next")
+        return self._result(size.value) if size.value > 0 else None
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            segment = self.next()
+            if segment is None:
+                break
+            yield segment
+
+
+def open_split(
+    edi: BytesLike,
+    mode: int = ParseMode.JSON,
+    config: Optional[BytesLike] = None,
+) -> SplitSession:
+    """
+    Open a split session. config must contain a split section with segment_id.
+
+    Unlike start_split, any number of sessions can be open at once, on different threads.
+    Close it (or use it in a with block) when done.
+    """
+    fn = _v2("split_open")
+    input_buffer, input_length = _utf8(edi)
+    config_buffer, config_length = _utf8(config)
+    handle = ctypes.c_int64(0)
+    check(fn(input_buffer, input_length, int(mode), config_buffer, config_length, ctypes.byref(handle)), "split_open")
+    return SplitSession(handle.value)
+
+
+def open_merge(json_text: BytesLike) -> MergeSession:
+    """Open a merge session from a full interchange JSON document."""
+    fn = _v2("merge_open")
+    buffer, length = _utf8(json_text)
+    handle = ctypes.c_int64(0)
+    check(fn(buffer, length, ctypes.byref(handle)), "merge_open")
+    return MergeSession(handle.value)
+
+
+def open_merge_with_models(json_text: BytesLike, model: Optional[BytesLike] = None) -> MergeSession:
+    """Open a merge session that builds by the models, as build_with_models does."""
+    fn = _v2("merge_open_with_models")
+    buffer, length = _utf8(json_text)
+    model_buffer, model_length = _utf8(model)
+    handle = ctypes.c_int64(0)
+    check(fn(buffer, length, model_buffer, model_length, ctypes.byref(handle)), "merge_open_with_models")
+    return MergeSession(handle.value)
 
 
 # ---------------------------------------------------------------------------

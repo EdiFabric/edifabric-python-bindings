@@ -51,6 +51,9 @@ jobs:
           path: dist
       - run: python -m pip install --no-index --find-links dist edifabric-x12
       - run: python scripts/smoke_test.py
+        env:
+          # A serial of your own keeps the smoke tests off the demo serial's small daily quota.
+          EDIFABRIC_SERIAL: ${{ secrets.EDIFABRIC_SERIAL }}
 
   publish:
     needs: smoke-test

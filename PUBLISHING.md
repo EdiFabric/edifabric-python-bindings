@@ -35,7 +35,10 @@ source distribution, because a package without the native library would not work
    - Environment `pypi` on PyPI, `testpypi` on TestPyPI
 3. In the GitHub repository, create the environments `pypi` and `testpypi`
    (**Settings > Environments**). Add required reviewers to `pypi` if releases need approval.
-4. For uploads from your machine only: create API tokens on PyPI and TestPyPI and keep them in
+4. Add a repository secret `EDIFABRIC_SERIAL` (**Settings > Secrets and variables > Actions**) with a
+   Developer or Enterprise serial. The smoke tests parse on every platform, and the demo serial's daily quota
+   (error 639) runs out quickly. Without the secret they fall back to the demo serial.
+5. For uploads from your machine only: create API tokens on PyPI and TestPyPI and keep them in
    `~/.pypirc` or set `TWINE_USERNAME=__token__` and `TWINE_PASSWORD=<token>`.
 
 ## Release
